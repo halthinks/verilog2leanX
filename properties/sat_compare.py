@@ -9,7 +9,7 @@ import subprocess
 from tempfile import TemporaryDirectory
 import time
 
-from verilog2lean.frontend import elaborate, digest, ident
+from verilog2lean.frontend import elaborate, digest, ident, validate_rtl_path
 from verilog2lean.lower import Circuit, Unsupported
 
 from .check import Interface, contract_object, audit, emit
@@ -79,13 +79,16 @@ def sat(files, observer, count, timeout):
             tasks.append("sat -seq 2 -enable_undef -set-def-inputs -set-init-def -prove-skip 1 "
                          f"-prove {signal} {target}")
     exe = os.environ.get("YOSYS", "yosys")
+    safe_files = [str(validate_rtl_path(f).resolve()) for f in files]
+    for sf in safe_files:
+        validate_rtl_path(sf)
     with TemporaryDirectory(dir=".") as td:
         obs = Path(td) / "observer.sv"
         obs.write_text(observer)
-        script = ("read_verilog -sv -noautowire " + " ".join(map(str, files))
-                  + f" {obs}; hierarchy -check -top v2l_observer; proc; flatten; "
+        script = ("read_verilog -sv -noautowire " + " ".join(safe_files)
+                  + f" {obs.name}; hierarchy -check -top v2l_observer; proc; flatten; "
                     "memory; opt -full; check -assert; " + "; ".join(tasks))
-        p = subprocess.run([exe, "-Q", "-T", "-p", script], text=True,
+        p = subprocess.run([exe, "-Q", "-T", "-p", script], cwd=td, text=True,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
     if p.returncode or re.search(r"^Warning:|from init attribute", p.stdout, re.M):
         lines = [s for s in p.stdout.splitlines() if "Warning:" in s or "ERROR:" in s]

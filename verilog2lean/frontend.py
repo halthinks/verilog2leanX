@@ -20,6 +20,25 @@ def ident(x):
     return x
 
 
+def validate_rtl_path(raw_path, *, allowed_root=None):
+    """Reject script/glob metacharacters, leading '-', '..', and root-escaping symlinks."""
+    path_str = str(raw_path)
+    if (
+        not re.fullmatch(r"[a-zA-Z0-9_./+@-]+", path_str)
+        or path_str.startswith("-")
+        or any(part == ".." for part in Path(path_str).parts)
+    ):
+        raise Unsupported(f"unsafe RTL path: {path_str!r}")
+    path = Path(path_str)
+    if allowed_root is not None:
+        root = Path(allowed_root).resolve()
+        if path.is_symlink():
+            raise Unsupported(f"symlink rejected in RTL input path: {path_str!r}")
+        if not path.resolve().is_relative_to(root):
+            raise Unsupported(f"RTL path escapes allowed root: {path_str!r}")
+    return path
+
+
 def convert_sv(args, defines, timeout):
     """Run only when explicitly selected. Record both sides of this trust boundary."""
     tool = shutil.which(os.environ.get("SV2V", "sv2v"))
@@ -41,11 +60,12 @@ def convert_sv(args, defines, timeout):
 
 def audit_source(source, path):
     """Guard against behavior synthesis may erase before JSON emission."""
-    if re.search(rb"\btranslate_(?:off|on)\b", source, re.I):
+    joined = re.sub(rb"\\\r?\n", b"", source)
+    if re.search(rb"\btranslate_(?:off|on)\b", joined, re.I):
         raise Unsupported(f"translate pragmas require independent checking in {path}")
-    tokens = re.sub(rb'//[^\n]*|/\*.*?\*/|"(?:[^"\\]|\\.)*"', b" ", source, flags=re.S)
-    if re.search(rb"\x60include\b|\$readmem[hb]\b", tokens):
-        raise Unsupported(f"use self-contained inputs without includes or external memory in {path}")
+    tokens = re.sub(rb'//[^\n]*|/\*.*?\*/|"(?:[^"\\]|\\.)*"', b" ", joined, flags=re.S)
+    if re.search(rb"\x60include\b|\$(?:readmem[hb]|writemem[hb]|fopen|system|popen)\b", tokens, re.I):
+        raise Unsupported(f"use self-contained inputs without includes, external memory, or host I/O in {path}")
     if re.search(rb"#\s*(?![\s(])|(?:\bassign|\balways|\binitial|\bbegin|<=|=|;|@\s*\([^)]*\))\s*#"
                  rb"|\b(?:specify|endspecify|force|release|fork|join_any|join_none|tranif[01])\b", tokens):
         raise Unsupported(f"timing control or unsynthesized behavior in {path}")
@@ -55,15 +75,15 @@ def audit_source(source, path):
 
 
 def elaborate(files, top, params, defines, timeout=120, *, sv2v=False, defer=False,
-              yosys_memory_mib=None):
+              yosys_memory_mib=None, allowed_root=None):
     top = ident(top)
     args = []
+    raw_paths = []
     sources = []
     source_notes = []
     for f in files:
-        path = Path(f)
-        if not re.fullmatch(r"[a-zA-Z0-9_./+@-]+", str(path)) or str(path).startswith("-"):
-            raise Unsupported("use simple filenames without spaces or metacharacters")
+        path = validate_rtl_path(f, allowed_root=allowed_root)
+        raw_paths.append(path)
         args.append(str(path))
         source = path.read_bytes()
         if sv2v and re.search(rb"\x60include\b|\btranslate_(?:off|on)\b", source):
@@ -100,13 +120,19 @@ def elaborate(files, top, params, defines, timeout=120, *, sv2v=False, defer=Fal
         if converted is not None:
             # A stable relative name keeps Yosys source annotations reproducible.
             (Path(td)/"converted.v").write_bytes(converted)
-        dest = dst.name if sv2v else str(dst)
+        if not sv2v:
+            resolved_args = [str(validate_rtl_path(p.resolve())) for p in raw_paths]
+            script = (
+                f"read_verilog -sv -noautowire {flags} {' '.join(resolved_args)}; "
+                f"{config}; proc; flatten; memory; opt -full; check -assert"
+            )
+        dest = dst.name
         command = [tool, "-q", "-p", script+f"; write_json {dest}"]
         if yosys_memory_mib is not None:
             if yosys_memory_mib <= 0:
                 raise Unsupported("Yosys memory limit must be positive")
             command = ["prlimit", f"--as={yosys_memory_mib * 1024**2}", "--", *command]
-        p = subprocess.run(command, cwd=td if sv2v else None, capture_output=True, timeout=timeout, text=True)
+        p = subprocess.run(command, cwd=td, capture_output=True, timeout=timeout, text=True)
         if p.returncode:
             raise Unsupported("Yosys failed: "+p.stderr[-1800:])
         if re.search(r"tri.state|ignored|implicitly declared|conflicting drivers|unsupported", p.stderr, re.I):
